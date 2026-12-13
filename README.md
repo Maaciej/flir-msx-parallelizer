@@ -171,7 +171,7 @@ By default, the script bundles all images and the full radiometric temperature m
 1. **Clone this repository:**
    ```bash
    git clone https://github.com/Maaciej/flir-msx-parallelizer.git
-   cd flir-msx-paralizator
+   cd flir-msx-parallelizer
    ```
 
 2. **Install Python dependencies:**
