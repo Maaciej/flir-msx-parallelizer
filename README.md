@@ -108,7 +108,7 @@ And also you can change thermal layer opacity.
 
 <img src="pictures/customize_opacity.gif" alt="customize opacity">
 
-Can change edges amplification.
+Can change optical edges amplification.
 <br>
 
 <img src="pictures/customize_edges.gif" alt="customize edges">
@@ -170,7 +170,7 @@ By default, the script bundles all images and the full radiometric temperature m
 
 1. **Clone this repository:**
    ```bash
-   git clone https://github.com<YOUR_GITHUB_USERNAME>/flir-msx-paralizator.git
+   git clone https://github.com/Maaciej/flir-msx-parallelizer.git
    cd flir-msx-paralizator
    ```
 
