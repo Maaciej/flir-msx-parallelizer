@@ -248,7 +248,7 @@ For an input file named `FLIR_001.jpg`:
 
 If this tool saved you some time or helped with your thermal inspections or just had fun with looking at your thermal pictures in diferent way, feel free to support the project:
 
-[![ko-fi](https://ko-fi.com)](https://ko-fi.com)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-FF5E5B?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/ojezu)
 
 ---
 
