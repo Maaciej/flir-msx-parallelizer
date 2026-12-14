@@ -1,4 +1,4 @@
-# FLIR MSX Paralizator
+# FLIR MSX Parallerizer
 > **Thermal-to-Optical Parallelizer & Parallax Calibrator** — *A precision alignment tool that "paralyzes" dual-lens parallax error and locks your FLIR One visible and infrared layers in parallel.*
 
 **FLIR MSX Paralizator** unpacks radiometric FLIR JPEG images, extracts the full uncropped visible-light photograph alongside raw thermal data, and provides an interactive GUI to align both lenses pixel-for-pixel. Once calibrated, it generates a **100% self-contained interactive HTML report** that works offline in any browser (and optionally exports standalone high-resolution image layers).
@@ -148,9 +148,6 @@ This tool has been developed and thoroughly tested using images captured with a 
   * **Optical Image Enhancement:** Real-time brightness and contrast sliders to improve dark or low-contrast visible-light backgrounds.
 * **Real-Time 1:1 Magnifier & Spot Thermometer:** Zoom (`1x`, `2x`, `4x`) into fine details under the cursor with live temperature readout (`°C`) and IR sensor coordinates.
 
-![Calibrator GUI Screenshot](docs/calibrator_gui.png)
-*(Placeholder: Add a screenshot of the 4-column Tkinter calibration window here)*
-
 ---
 
 ### 2. Self-Contained Interactive HTML Report
@@ -238,7 +235,7 @@ For an input file named `FLIR_001.jpg`:
 
 ## Tech Stack
 * **Radiometric Decoding:** [`flyr`](https://pypi.org)
-* **Image Processing & Vision:** `Pillow`, `NumPy`, `SciPy`
+* **Image Processing & Vision:** `Pillow`, `NumPy`, `SciPy`, `opencv`
 * **Desktop GUI:** `Tkinter` / `ttk`
 * **Interactive Report:** Vanilla HTML5 `<canvas>`, CSS3 `clip-path`, ES6 JavaScript
 
