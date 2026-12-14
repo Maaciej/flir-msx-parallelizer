@@ -1,9 +1,6 @@
 #!/usr/bin/env python
 # coding: utf-8
 
-# In[1]:
-
-
 import os
 import sys
 import io
@@ -12,6 +9,10 @@ import base64
 import argparse
 import webbrowser
 from datetime import datetime
+import cv2
+import struct
+from pathlib import Path
+
 
 import numpy as np
 from PIL import Image, ImageTk, ImageChops, ImageFilter, ImageDraw, ExifTags
@@ -99,6 +100,71 @@ def parse_cli_arguments():
     
 #*******************************************************************************************************************************
 
+def read_flir_fff(jpg_path):
+    """Return FFF payload assembled from FLIR APP1 JPEG segments."""
+    raw = Path(jpg_path).read_bytes()
+    chunks = []
+    pos = 0
+
+    while True:
+        pos = raw.find(b"\xff\xe1", pos)
+        if pos < 0 or pos + 4 > len(raw):
+            break
+
+        segment_length = int.from_bytes(raw[pos + 2:pos + 4], "big")
+        payload = raw[pos + 4:pos + 2 + segment_length]
+
+        # FLIR APP1 header: "FLIR\0" + version + chunk number + chunk count
+        if payload.startswith(b"FLIR\x00"):
+            chunks.append(payload[8:])
+
+        pos += 2 + segment_length
+
+    if not chunks:
+        raise ValueError("FLIR APP1 segment not found")
+
+    fff_data = b"".join(chunks)
+    if not fff_data.startswith(b"FFF\x00"):
+        raise ValueError("Invalid FFF header")
+
+    return fff_data
+
+
+def read_flir_pip_record(jpg_path):
+    """Read PiP record 0x002a: Real2IR, OffsetX and OffsetY."""
+    fff_data = read_flir_fff(jpg_path)
+
+    # 0x18: record directory offset, 0x1c: record count, both big-endian
+    directory_offset = int.from_bytes(fff_data[0x18:0x1c], "big")
+    entry_count = int.from_bytes(fff_data[0x1c:0x20], "big")
+
+    for index in range(entry_count):
+        entry_start = directory_offset + 32 * index
+        entry = fff_data[entry_start:entry_start + 32]
+
+        if len(entry) < 32:
+            break
+
+        record_type = int.from_bytes(entry[0:2], "big")
+        if record_type != 0x002A:
+            continue
+
+        record_offset = int.from_bytes(entry[12:16], "big")
+        record_length = int.from_bytes(entry[16:20], "big")
+        record = fff_data[record_offset:record_offset + record_length]
+
+        if len(record) < 8:
+            raise ValueError("PiP record is too short")
+
+        real2ir = struct.unpack_from("<f", record, 0)[0]
+        offset_x = struct.unpack_from("<h", record, 4)[0]
+        offset_y = struct.unpack_from("<h", record, 6)[0]
+
+        return real2ir, offset_x, offset_y
+
+    raise ValueError("PiP record 0x002a not found")
+
+
 class FlirEngine:
     """Handles FLIR radiometric unpacking, palette rendering, and binary cutoff masks."""
     
@@ -119,16 +185,24 @@ class FlirEngine:
         self.rotation_deg = 0
         self.cache_ir = {}
 
-    def apply_optical_adjustments(self, brightness=1.0, contrast=1.0):
-        """Updates self.opt_full with current rotation, brightness, and contrast."""
+    def apply_optical_adjustments(self, brightness=1.0, contrast=1.0, use_clahe=False):
+        """Updates self.opt_full with current rotation, CLAHE boost, brightness, and contrast."""
         from PIL import ImageEnhance
         img = self.opt_base
         if self.rotation_deg == 90:
-            img = img.transpose(Image.Transpose.ROTATE_270)  # 90 deg clockwise
+            img = img.transpose(Image.Transpose.ROTATE_270)
         elif self.rotation_deg == 180:
             img = img.transpose(Image.Transpose.ROTATE_180)
         elif self.rotation_deg == 270:
-            img = img.transpose(Image.Transpose.ROTATE_90)   # 90 deg counter-clockwise
+            img = img.transpose(Image.Transpose.ROTATE_90)
+
+        if use_clahe:
+            # Wyrównanie kontrastu na kanale jasności (LAB), aby zachować naturalne kolory RGB
+            lab = cv2.cvtColor(np.array(img), cv2.COLOR_RGB2LAB)
+            l, a, b = cv2.split(lab)
+            clahe = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8))
+            l = clahe.apply(l)
+            img = Image.fromarray(cv2.cvtColor(cv2.merge((l, a, b)), cv2.COLOR_LAB2RGB))
 
         if abs(brightness - 1.0) > 0.01:
             img = ImageEnhance.Brightness(img).enhance(brightness)
@@ -137,6 +211,7 @@ class FlirEngine:
 
         self.opt_full = img
         self.opt_w, self.opt_h = self.opt_full.size
+
 
     def rotate_all_90(self, clockwise=True, brightness=1.0, contrast=1.0):
         """Rotates both optical image and thermal matrix by +/- 90 degrees."""
@@ -190,11 +265,16 @@ class FlirEngine:
                 pil_ir = pil_ir.transpose(Image.Transpose.ROTATE_90)
 
             self.cache_ir[palette_name] = pil_ir
+            
+            
+        # W FlirEngine.get_ir_image (przed sekcją 3):
+        if palette_name == "clahe-mono":
+            ir_norm = cv2.normalize(self.temp_c, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
+            clahe = cv2.createCLAHE(clipLimit=3.5, tileGridSize=(6, 6))
+            eq = clahe.apply(ir_norm)
+            return Image.fromarray(eq, mode="L").convert("RGB"), None
 
         return self.cache_ir[palette_name], None
-
-
-# In[2]:
 
 
 def get_temperature_at_cursor(engine, state, cursor_pos, preview_scale):
@@ -350,55 +430,51 @@ def render_magnifier(engine, state, cursor_pos, preview_scale, mag_size=210):
     draw.line([(mid, mid - 12), (mid, mid + 12)], fill=(0, 255, 0), width=1)
     return mag_comp
 
-def estimate_initial_alignment(thermogram, opt_w, opt_h):
-    """
-    Attempts to read factory optical-to-IR alignment from FLIR metadata (PiP bounds or Real2IR/Offset).
-    Falls back to safe centered defaults if metadata is missing or out of bounds.
-    """
-    ir_h, ir_w = thermogram.celsius.shape
-    fallback_sx = 0.75
-    fallback_sy = round(fallback_sx * (ir_h / ir_w) * (opt_w / opt_h), 4)
-    fallback = (int(opt_w * 0.12), int(opt_h * 0.12), fallback_sx, fallback_sy)
+def estimate_initial_alignment(thermogram, optical_width, optical_height, jpg_path=None):
+    """Estimate optical-to-thermal alignment from FLIR PiP metadata."""
+    thermal_height, thermal_width = thermogram.celsius.shape
 
-    meta = getattr(thermogram, "metadata", None)
-    if meta is None:
-        return fallback
+    def fallback():
+        scale_x = 0.75
+        scale_y = scale_x * (thermal_height / thermal_width) / (optical_height / optical_width)
+        position_x = int((optical_width - optical_width * scale_x) / 2)
+        position_y = int((optical_height - optical_height * scale_y) / 2)
+        print("[AUTO-ALIGN] PiP metadata missing, using 0.75 centered fallback")
+        return position_x, position_y, scale_x, scale_y
 
-    # Method 1: Picture-in-Picture bounding box (pip_x1, pip_x2, pip_y1, pip_y2)
-    pip_attrs = ("pip_x1", "pip_x2", "pip_y1", "pip_y2")
-    if all(hasattr(meta, a) and getattr(meta, a) is not None for a in pip_attrs):
-        x1, x2 = float(meta.pip_x1), float(meta.pip_x2)
-        y1, y2 = float(meta.pip_y1), float(meta.pip_y2)
-        w_box, h_box = x2 - x1, y2 - y1
-        if 20 < w_box <= opt_w * 1.5 and 20 < h_box <= opt_h * 1.5:
-            sx = round(w_box / opt_w, 4)
-            sy = round(h_box / opt_h, 4)
-            print(f"[AUTO-ALIGN] Loaded PiP bounds from FLIR metadata: x={int(x1)}, y={int(y1)}, sx={sx}, sy={sy}")
-            return int(x1), int(y1), sx, sy
+    if not jpg_path:
+        return fallback()
 
-    # Method 2: Real2IR scale ratio + OffsetX / OffsetY
-    real2ir = getattr(meta, "real_to_ir", None) or getattr(meta, "real2ir", None)
-    if real2ir is not None and float(real2ir) > 0.1:
-        r = float(real2ir)
-        # Real2IR defines how many times wider the visible FOV is compared to the IR sensor
-        sx = round(1.0 / r, 4) if r >= 1.0 else round(r, 4)
-        sy = round(sx * (ir_h / ir_w) * (opt_w / opt_h), 4)
+    try:
+        real2ir, offset_x, offset_y = read_flir_pip_record(jpg_path)
+    except Exception as error:
+        print(f"[AUTO-ALIGN] Failed to read PiP metadata: {error}")
+        return fallback()
 
-        off_x = float(getattr(meta, "offset_x", 0) or 0)
-        off_y = float(getattr(meta, "offset_y", 0) or 0)
+    if real2ir <= 0:
+        return fallback()
 
-        # Center IR frame on optical frame and apply FLIR offset
-        pos_x = int((opt_w * (1.0 - sx) / 2.0) + off_x)
-        pos_y = int((opt_h * (1.0 - sy) / 2.0) + off_y)
+    scale_x = 1.0 / real2ir if real2ir >= 1.0 else real2ir
+    scale_y = scale_x * (thermal_height / thermal_width) / (optical_height / optical_width)
 
-        if 0.1 <= sx <= 1.5 and 0.1 <= sy <= 1.5:
-            print(f"[AUTO-ALIGN] Loaded Real2IR={r:.2f}, Offset=({off_x},{off_y}) -> x={pos_x}, y={pos_y}, sx={sx}, sy={sy}")
-            return pos_x, pos_y, sx, sy
+    # PiP offsets are in thermal pixels, so convert them to optical pixels
+    pixel_scale = optical_width / thermal_width
+    center_x = optical_width / 2.0 + offset_x * pixel_scale
+    center_y = optical_height / 2.0 + offset_y * pixel_scale
 
-    print("[AUTO-ALIGN] No usable PiP/Real2IR metadata found; using centered defaults.")
-    return fallback
+    position_x = int(round(center_x - optical_width * scale_x / 2.0))
+    position_y = int(round(center_y - optical_height * scale_y / 2.0))
 
+    print(
+        f"[AUTO-ALIGN] Real2IR={real2ir:.6f}, "
+        f"Offset=({offset_x},{offset_y}) -> "
+        f"x={position_x}, y={position_y}, "
+        f"sx={scale_x:.4f}, sy={scale_y:.4f}"
+    )
 
+    return position_x, position_y, scale_x, scale_y
+    
+    
 def draw_spot_markers(img, engine, state, res_mult=1.0):
     """Draws user-placed thermal spot markers onto a PIL image."""
     markers = state.get("markers", [])
@@ -441,7 +517,7 @@ def draw_spot_markers(img, engine, state, res_mult=1.0):
 # In[3]:
 
 
-def run_ir_calibrator(thermogram, out_optical_path, out_composed_path):
+def run_ir_calibrator(thermogram, out_optical_path, out_composed_path, source_path):
     """Launches the interactive Tkinter GUI for optical-to-thermal alignment."""
     # === [1] ENGINE & VIEWPORT INITIALIZATION ===
     engine = FlirEngine(thermogram)
@@ -457,7 +533,7 @@ def run_ir_calibrator(thermogram, out_optical_path, out_composed_path):
     }
 
     palettes = [
-        "ORIGINAL", "turbo", "inferno", "plasma", "magma", "jet", "hot",
+        "ORIGINAL", "turbo", "clahe-mono", "inferno", "plasma", "magma", "jet", "hot",
         "viridis", "rainbow", "cividis", "copper", "grayscale",
         "grayscale-inverted", "2-color-gradient"
     ]
@@ -470,7 +546,7 @@ def run_ir_calibrator(thermogram, out_optical_path, out_composed_path):
     root.focus_force()
     root.after(800, lambda: root.attributes("-topmost", False))
 
-    init_x, init_y, init_sx, init_sy = estimate_initial_alignment(thermogram, opt_w, opt_h)
+    init_x, init_y, init_sx, init_sy = estimate_initial_alignment(thermogram, opt_w, opt_h, source_path)
     state = {
         "x": tk.IntVar(value=init_x), "y": tk.IntVar(value=init_y),
         "sx": tk.DoubleVar(value=init_sx), "sy": tk.DoubleVar(value=init_sy),
@@ -480,6 +556,7 @@ def run_ir_calibrator(thermogram, out_optical_path, out_composed_path):
         "iso_temp": tk.DoubleVar(value=round((engine.min_t + engine.max_t) / 2, 1)),
         "c_low": (255, 255, 255), "c_high": (255, 0, 0),
         "opt_bright": tk.DoubleVar(value=1.0), "opt_contr": tk.DoubleVar(value=1.0),
+        "opt_clahe": tk.BooleanVar(value=False),
         "markers": [],
     }
     cursor_pos = {"x": view["w"] // 2, "y": view["h"] // 2}
@@ -624,6 +701,24 @@ def run_ir_calibrator(thermogram, out_optical_path, out_composed_path):
     b1.pack(side=tk.LEFT, padx=(0, 4))
     b2 = tk.Button(f_cols, text="Above Color (High)", bg="#ff0000", fg="white", width=14, font=("Arial", 8), command=lambda: pick_color("c_high", b2))
     b2.pack(side=tk.LEFT)
+    
+    def toggle_vision_boost():
+        is_on = state["opt_clahe"].get()
+        # Włącza/wyłącza CLAHE na obrazie optycznym oraz przełącza paletę na clahe-mono / ORIGINAL
+        engine.apply_optical_adjustments(state["opt_bright"].get(), state["opt_contr"].get(), use_clahe=is_on)
+        view["opt_prev"] = engine.opt_full.resize((view["w"], view["h"]), Image.Resampling.LANCZOS)
+        state["palette"].set("clahe-mono" if is_on else "ORIGINAL")
+        refresh_all()
+
+    tk.Checkbutton(
+        tab_ir,
+        text="Align Helper: Boost Optical & IR Contrast (CLAHE)",
+        variable=state["opt_clahe"],
+        font=("Arial", 8, "bold"),
+        fg="#1565c0",
+        command=toggle_vision_boost
+    ).pack(anchor="w", pady=(6, 2))
+
 
     # --- TAB 2: OPTICAL ENHANCEMENT & 90-DEG ROTATION ---
     def update_optical_only(*args):
@@ -1006,7 +1101,7 @@ if __name__ == "__main__":
         path_comp = os.path.join(output_dir, f"{base_name}_2_ir_composed_legend.jpg")
 
     path_html = os.path.join(output_dir, f"{base_name}.html")
-    cal_data = run_ir_calibrator(thermogram, path_opt, path_comp)
+    cal_data = run_ir_calibrator(thermogram, path_opt, path_comp, image_path)
     if cal_data:
         build_self_contained_html(path_html, image_path, thermogram, cal_data)
         webbrowser.open("file://" + os.path.abspath(path_html))
